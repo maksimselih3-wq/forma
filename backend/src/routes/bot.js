@@ -352,8 +352,8 @@ async function sendIosBroadcast(adminChat) {
   await tg('sendMessage', { chat_id: adminChat, text: `Рассылка готова: доставлено ${sent}, не доставлено ${failed} (бот не запущен у человека или заблокирован).` });
 }
 
-// Сообщение «всё снова работает» после сбоя: по одному разу на дату, push если есть, иначе сообщение в Telegram
-const UP_TEXT = '✅ <b>Forma снова работает</b>\n\nБыл сбой связи с сервером, сейчас всё починили. Если приложение не открывается или не грузит данные - закрой его полностью и открой снова.\n\nСпасибо за терпение 🙏';
+// Рассылка-напоминание (/up_test - проба себе, /up_send - всем): по одному разу на дату, push если есть, иначе сообщение в Telegram
+const UP_TEXT = '🎉 <b>Yeei!</b>\n\nЗафиксируй свою тренировку в Forma!';
 async function sendUpBroadcast(adminChat) {
   const key = 'up-' + new Date().toISOString().slice(0, 10);
   await query(`CREATE TABLE IF NOT EXISTS broadcast_log (
@@ -530,7 +530,7 @@ async function handleMessage(msg) {
   }
   if (text === '/up_send') {
     if (!(await isAdmin(msg.from.id))) return;
-    await tg('sendMessage', { chat_id: chatId, text: 'Отправляю всем сообщение «Forma снова работает». Напишу, когда закончу.' });
+    await tg('sendMessage', { chat_id: chatId, text: 'Отправляю всем сообщение «Yeei! Зафиксируй свою тренировку в Forma!». Напишу, когда закончу.' });
     sendUpBroadcast(chatId).catch((e) => tg('sendMessage', { chat_id: chatId, text: `Рассылка остановилась: ${e.message}` }));
     return;
   }
