@@ -46,6 +46,16 @@ const schemaReady = (async () => {
     await query(`ALTER TABLE workouts ADD COLUMN IF NOT EXISTS altitude_m INT`);
     await query(`ALTER TABLE workouts ADD COLUMN IF NOT EXISTS camp BOOLEAN NOT NULL DEFAULT FALSE`);
   await query(`ALTER TABLE workouts ADD COLUMN IF NOT EXISTS total_km NUMERIC(6,2)`);
+    // пост к записи дня: свой текст, настроение и фото (post = { text, mood, photos: [id], at })
+    await query(`ALTER TABLE workouts ADD COLUMN IF NOT EXISTS post JSONB`);
+    await query(`CREATE TABLE IF NOT EXISTS workout_photos (
+      id SERIAL PRIMARY KEY,
+      workout_id INT REFERENCES workouts(id) ON DELETE CASCADE,
+      user_id INT,
+      mime TEXT,
+      data TEXT,
+      created_at TIMESTAMPTZ DEFAULT now())`);
+    await query(`CREATE INDEX IF NOT EXISTS workout_photos_workout ON workout_photos(workout_id)`);
     console.log('Workouts schema OK (вторая тренировка)');
   } catch (err) {
     console.error('Workouts migration failed:', err.message);
@@ -501,6 +511,93 @@ router.get('/:id', requireTelegramAuth, async (req, res) => {
   const result = await query(`${WORKOUT_SELECT} WHERE w.id = $1 AND w.user_id = $2`, [req.params.id, user.id]);
 
   if (result.rows.length === 0) return res.status(404).json({ error: 'Запись не найдена' });
+  res.json({ workout: (await attachVisibleTo(result.rows))[0] });
+});
+
+
+// ===================================================================
+//  ПОСТ К ЗАПИСИ ДНЯ: свой текст, настроение и фото. Видят те, кому открыта сама запись.
+//  POST   /api/workouts/:id/post { text, mood, keep: [id фото], add: [data-URL], visibility, visible_to }
+//  DELETE /api/workouts/:id/post
+// ===================================================================
+const POST_MAX_PHOTOS = 4;
+const POST_PHOTO_MAX_CHARS = 700_000;   // ~500 КБ в base64: приложение заранее ужимает фото до ~150 КБ
+const POST_USER_PHOTO_LIMIT = 150;      // чтобы бесплатная база не забилась
+router.post('/:id/post', requireTelegramAuth, async (req, res) => {
+  const user = await getInternalUser(req.telegramUser.id);
+  if (!user) return res.status(404).json({ error: 'User not found' });
+  await schemaReady;
+  const wid = parseInt(req.params.id, 10);
+  const found = await query('SELECT id, source, visibility, post FROM workouts WHERE id = $1 AND user_id = $2', [wid, user.id]);
+  const w = found.rows[0];
+  if (!w) return res.status(404).json({ error: 'Запись не найдена' });
+  if (w.source === 'strava') return res.status(400).json({ error: 'Тренировки из Strava закрыты, пост к ним не сделать. Дополни запись и сохрани её.' });
+
+  const text = txt(req.body.text, 1000);
+  const mood = txt(req.body.mood, 8);
+  const keep = [...new Set((Array.isArray(req.body.keep) ? req.body.keep : []).map((x) => parseInt(x, 10)).filter((x) => x > 0))];
+  const add = (Array.isArray(req.body.add) ? req.body.add : []).filter((x) => typeof x === 'string');
+  for (const d of add) {
+    if (!/^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(d) || d.length > POST_PHOTO_MAX_CHARS) {
+      return res.status(400).json({ error: 'Фото не подошло: нужен JPEG, PNG или WebP поменьше' });
+    }
+  }
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const own = await client.query('SELECT id FROM workout_photos WHERE workout_id = $1 ORDER BY id', [wid]);
+    const ownIds = own.rows.map((r) => r.id);
+    const keepIds = keep.filter((id) => ownIds.includes(id)).slice(0, POST_MAX_PHOTOS);
+    if (keepIds.length + add.length > POST_MAX_PHOTOS) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ error: `В посте можно до ${POST_MAX_PHOTOS} фото` });
+    }
+    if (!text && !mood && !keepIds.length && !add.length) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ error: 'Пост пустой: напиши пару слов или добавь фото' });
+    }
+    const total = (await client.query('SELECT count(*)::int AS n FROM workout_photos WHERE user_id = $1', [user.id])).rows[0].n;
+    const removed = ownIds.filter((id) => !keepIds.includes(id)).length;
+    if (total - removed + add.length > POST_USER_PHOTO_LIMIT) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ error: 'Слишком много фото в постах: удали старые' });
+    }
+    const drop = ownIds.filter((id) => !keepIds.includes(id));
+    if (drop.length) await client.query('DELETE FROM workout_photos WHERE id = ANY($1::int[])', [drop]);
+    const newIds = [];
+    for (const d of add) {
+      const m = d.match(/^data:(image\/[a-z]+);base64,(.*)$/);
+      const r = await client.query('INSERT INTO workout_photos (workout_id, user_id, mime, data) VALUES ($1, $2, $3, $4) RETURNING id', [wid, user.id, m[1], m[2]]);
+      newIds.push(r.rows[0].id);
+    }
+    const post = { text, mood, photos: [...keepIds, ...newIds], at: w.post?.at || new Date().toISOString() };
+    if (req.body.visibility !== undefined) {
+      const vis = cleanVisibility(req.body.visibility);
+      await client.query('UPDATE workouts SET visibility = $1, post = $2 WHERE id = $3', [vis, JSON.stringify(post), wid]);
+      await saveVisibleTo(client, wid, user.id, vis, req.body.visible_to);
+    } else {
+      await client.query('UPDATE workouts SET post = $1 WHERE id = $2', [JSON.stringify(post), wid]);
+    }
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => 0);
+    throw err;
+  } finally {
+    client.release();
+  }
+  const result = await query(`${WORKOUT_SELECT} WHERE w.id = $1`, [wid]);
+  res.json({ workout: (await attachVisibleTo(result.rows))[0] });
+});
+
+router.delete('/:id/post', requireTelegramAuth, async (req, res) => {
+  const user = await getInternalUser(req.telegramUser.id);
+  if (!user) return res.status(404).json({ error: 'User not found' });
+  const wid = parseInt(req.params.id, 10);
+  const found = await query('SELECT id FROM workouts WHERE id = $1 AND user_id = $2', [wid, user.id]);
+  if (!found.rows[0]) return res.status(404).json({ error: 'Запись не найдена' });
+  await query('DELETE FROM workout_photos WHERE workout_id = $1', [wid]);
+  await query('UPDATE workouts SET post = NULL WHERE id = $1', [wid]);
+  const result = await query(`${WORKOUT_SELECT} WHERE w.id = $1`, [wid]);
   res.json({ workout: (await attachVisibleTo(result.rows))[0] });
 });
 
