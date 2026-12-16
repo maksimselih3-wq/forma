@@ -272,16 +272,46 @@ async function saveChildren(client, workoutId, sets, exercises) {
   }
 }
 
-// Старт: { name, discipline, result, place } - или null, если это обычная тренировка
+// День соревнований: { name, starts: [ { discipline, stage, result, place, wind, attempts, heights } ] }.
+// Для старых программ и подсчётов в самой записи остаются поля первого старта: discipline, result, place.
+const STAGES = ['Забег', 'Четвертьфинал', 'Полуфинал', 'Финал', 'Квалификация'];
+function cleanStart(x) {
+  if (!x || typeof x !== 'object') return null;
+  const place = parseInt(x.place, 10);
+  const stage = txt(x.stage, 20);
+  const s = {
+    discipline: txt(x.discipline, 40),
+    stage: stage && STAGES.some((t) => t.toLowerCase() === stage.toLowerCase()) ? STAGES.find((t) => t.toLowerCase() === stage.toLowerCase()) : null,
+    result: txt(x.result, 20),
+    place: place >= 1 && place <= 9999 ? place : null,
+    wind: txt(x.wind, 8),
+  };
+  // попытки в прыжках и метаниях: результат («7.12», «x» - заступ, «-» - пропуск) и ветер
+  if (Array.isArray(x.attempts)) {
+    const att = x.attempts.slice(0, 8).map((a) => ({ r: txt(a?.r, 10), w: txt(a?.w, 8) })).filter((a) => a.r);
+    if (att.length) s.attempts = att;
+  }
+  // высоты с попытками (прыжки в высоту, шест): o - взял с n-й попытки (1-3), x - не взял
+  if (Array.isArray(x.heights)) {
+    const hs = x.heights.slice(0, 40)
+      .map((h) => ({ h: txt(h?.h, 8), o: ['1', '2', '3', 'x'].includes(String(h?.o)) ? String(h.o) : null }))
+      .filter((h) => h.h && h.o);
+    if (hs.length) s.heights = hs;
+  }
+  return s.discipline || s.result || s.attempts || s.heights ? s : null;
+}
 function cleanCompetition(c) {
   if (!c || typeof c !== 'object') return null;
-  const out = {
-    name: txt(c.name, 80),
-    discipline: txt(c.discipline, 40),
-    result: txt(c.result, 20),
-    place: parseInt(c.place, 10) >= 1 && parseInt(c.place, 10) <= 9999 ? parseInt(c.place, 10) : null,
-  };
-  return out.discipline || out.result || out.name ? out : null;
+  const name = txt(c.name, 80);
+  let starts = Array.isArray(c.starts) ? c.starts.slice(0, 12).map(cleanStart).filter(Boolean) : [];
+  if (!starts.length) {
+    // старый вид: один старт прямо в записи
+    const one = cleanStart({ discipline: c.discipline, result: c.result, place: c.place });
+    if (one) starts = [one];
+  }
+  if (!starts.length) return name ? { name, discipline: null, result: null, place: null } : null;
+  const first = starts[0];
+  return { name, discipline: first.discipline, result: first.result, place: first.place, starts };
 }
 
 // Число в допустимых пределах, иначе пусто
