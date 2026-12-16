@@ -72,7 +72,7 @@ const PULSE_RULE = `Если указан пульс: «средний» и «м
 const PACE_RULE = `Темп: для средних и длинных отрезков и непрерывного бега (от ~600 м, кроссы, темповые, длительные) оценивай работу в темпе мин/км. Например, 10 км за 50 мин - это 5:00/км. Где в записи стоит «темп ≈ …/км», он уже посчитан - бери его, не пересчитывай. Сравнивай темп с прошлыми похожими тренировками и с пульсом (быстрее при том же пульсе - хороший знак). Для спринта (короткие отрезки до ~400 м), прыжков, метаний и ОФП темп на километр не считай - там важны время отрезка и качество.`;
 
 // Старты (соревнования)
-const COMP_RULE = `Если запись помечена как СТАРТ (соревнование) - это не обычная тренировка. Оцени результат: сравни с прошлыми стартами в этой дисциплине и с лучшими результатами спортсмена (если они есть ниже). Если это личный рекорд - обязательно отметь и порадуйся вместе с ним. Если результат хуже - без критики, коротко отметь, что могло повлиять (самочувствие, пульс, нагрузка в предыдущие дни), и не делай выводов за тренера.`;
+const COMP_RULE = `Если запись помечена как СТАРТ или ДЕНЬ СОРЕВНОВАНИЙ - это не обычная тренировка. В один день может быть несколько стартов (забег, полуфинал, финал, разные дистанции): оцени день целиком - как менялось время от забега к финалу, как спортсмен восстанавливался между стартами. В прыжках и метаниях смотри на ряд попыток (где лучшая, были ли заступы), для ветра помни, что попутный ветер выше 2,0 м/с результат в рекорды не засчитывает. Оцени результат: сравни с прошлыми стартами в этой дисциплине и с лучшими результатами спортсмена (если они есть ниже). Если это личный рекорд - обязательно отметь и порадуйся вместе с ним. Если результат хуже - без критики, коротко отметь, что могло повлиять (самочувствие, пульс, нагрузка в предыдущие дни), и не делай выводов за тренера.`;
 
 // ---------- Результаты стартов ----------
 // Прыжки и метания - «больше = лучше» (метры), бег и ходьба - «меньше = лучше» (время)
@@ -97,18 +97,36 @@ export function parseResult(result, discipline) {
 export function disciplineKey(d) {
   return String(d || '').toLowerCase().replace(/метр(ов|а)?/g, 'м').replace(/\s+/g, '').replace(/ё/g, 'е');
 }
-// Лучший результат в каждой дисциплине по списку записей
+// Старты записи: новые записи хранят список starts (день соревнований), старые - один старт прямо в записи
+export function compStarts(c) {
+  if (!c || typeof c !== 'object') return [];
+  if (Array.isArray(c.starts) && c.starts.length) return c.starts;
+  return c.discipline || c.result ? [{ discipline: c.discipline, result: c.result, place: c.place }] : [];
+}
+// Один старт словами: «60 м, финал: 7.12 (+0.8 м/с), 1 место»
+export function startText(s) {
+  if (!s) return '';
+  const res = s.result ? `${s.result}${s.wind ? ` (ветер ${s.wind} м/с)` : ''}` : '';
+  const head = [s.discipline, s.stage && s.stage.toLowerCase()].filter(Boolean).join(', ');
+  let tail = [res, s.place ? `${s.place} место` : ''].filter(Boolean).join(', ');
+  if (Array.isArray(s.attempts) && s.attempts.length) tail += `${tail ? '; ' : ''}попытки: ${s.attempts.map((a) => a.r + (a.w ? ` (${a.w})` : '')).join(' / ')}`;
+  if (Array.isArray(s.heights) && s.heights.length) tail += `${tail ? '; ' : ''}высоты: ${s.heights.map((h) => `${h.h} ${h.o === 'x' ? 'не взял' : h.o === '1' ? 'с 1-й' : h.o === '2' ? 'со 2-й' : 'с 3-й'}`).join(', ')}`;
+  return [head, tail].filter(Boolean).join(': ');
+}
+// Лучший результат в каждой дисциплине по списку записей (учитываются все старты каждого дня)
 export function bestResults(workouts) {
   const best = {};
   for (const w of workouts) {
     const c = w.competition;
-    if (!c?.discipline || !c?.result) continue;
-    const v = parseResult(c.result, c.discipline);
-    if (v == null) continue;
-    const key = disciplineKey(c.discipline);
-    const cur = best[key];
-    const better = !cur || (higherIsBetter(c.discipline) ? v > cur.value : v < cur.value);
-    if (better) best[key] = { value: v, discipline: c.discipline, result: c.result, date: String(w.date).slice(0, 10), name: c.name, id: w.id };
+    for (const st of compStarts(c)) {
+      if (!st?.discipline || !st?.result) continue;
+      const v = parseResult(st.result, st.discipline);
+      if (v == null) continue;
+      const key = disciplineKey(st.discipline);
+      const cur = best[key];
+      const better = !cur || (higherIsBetter(st.discipline) ? v > cur.value : v < cur.value);
+      if (better) best[key] = { value: v, discipline: st.discipline, result: st.result, date: String(w.date).slice(0, 10), name: c.name, id: w.id };
+    }
   }
   return Object.values(best);
 }
@@ -543,7 +561,7 @@ export function volumeKm(w) {
   (Array.isArray(w.sets) ? w.sets : []).forEach((s) => { m += (Number(s.distance_m) || 0) * repsCount(s.reps); });
   m += textMeters([w.warmup, w.cooldown].filter(Boolean).join('\n'));
   // старт: дистанция из дисциплины («5000 м», «10 км»)
-  if (w.competition && w.competition.discipline) m += textMeters(w.competition.discipline);
+  if (w.competition) compStarts(w.competition).forEach((st) => { if (st.discipline) m += /миля/i.test(st.discipline) ? 1609 : textMeters(st.discipline); });
   // если километраж записан только в заметках («12 км, с вставками…»), берём его; если и там, и в полях - большее (без двойного счёта)
   m = Math.max(m, textMaxMeters(w.notes));
   return m / 1000;
@@ -705,7 +723,8 @@ export function shortWorkout(w) {
   if (!w) return '';
   if (w.type === 'rest') return 'отдых';
   const c = w.competition;
-  if (c && (c.discipline || c.result)) return `старт ${[c.discipline, c.result].filter(Boolean).join(' - ')}`;
+  const cs = compStarts(c);
+  if (cs.length) return `старт${cs.length > 1 ? 'ы' : ''} ${cs.map((x) => [x.discipline, x.stage && x.stage.toLowerCase(), x.result].filter(Boolean).join(' - ')).join('; ')}`;
   const sets = (Array.isArray(w.sets) ? w.sets : []).filter((x) => x.distance_m || x.duration_s);
   if (sets.length) {
     const x = sets[0];
@@ -733,8 +752,11 @@ export function describeWorkout(w) {
 
   const parts = [];
   const c = w.competition;
-  if (c && (c.discipline || c.result)) {
-    parts.push(`СТАРТ${c.name ? ` «${c.name}»` : ''}: ${[c.discipline, c.result && `результат ${c.result}`, c.place && `${c.place} место`].filter(Boolean).join(', ')}`);
+  const cs = compStarts(c);
+  if (cs.length) {
+    parts.push(`${cs.length > 1 ? 'ДЕНЬ СОРЕВНОВАНИЙ' : 'СТАРТ'}${c.name ? ` «${c.name}»` : ''}: ${cs.map(startText).join(' | ')}`);
+  } else if (c?.name) {
+    parts.push(`СТАРТ «${c.name}»`);
   }
   const tl = timeLabel(w);
   if (tl) parts.push(`время ${tl}`);
