@@ -228,6 +228,32 @@ router.get('/avatar/:userId', async (req, res) => {
   res.status(404).end();
 });
 
+// ===================================================================
+//  ФОТО ИЗ ПОСТА: GET /api/friends/photo/:id?auth=... - картинка для <img>.
+//  Отдаём только тем, кому открыта сама запись (хозяину, выбранным друзьям, друзьям, тренеру).
+// ===================================================================
+const photoOk = new Map(); // `${auth}|${id}` -> до какого момента проверка действует
+router.get('/photo/:id', async (req, res) => {
+  const pid = parseInt(req.params.id, 10);
+  if (!pid) return res.status(400).end();
+  const okKey = `${req.query.auth}|${pid}`;
+  if (!(photoOk.get(okKey) > Date.now())) {
+    const auth = await resolveAuth(req.query.auth);
+    if (!auth?.user) return res.status(401).end();
+    const me = await getInternalUser(auth.user.id);
+    const ph = await query('SELECT workout_id FROM workout_photos WHERE id = $1', [pid]);
+    if (!me || !ph.rows[0]) return res.status(404).end();
+    if (!(await getVisibleWorkout(me.id, ph.rows[0].workout_id))) return res.status(403).end();
+    if (photoOk.size > 5000) photoOk.clear();
+    photoOk.set(okKey, Date.now() + 60_000);
+  }
+  const r = await query('SELECT mime, data FROM workout_photos WHERE id = $1', [pid]);
+  if (!r.rows[0]) return res.status(404).end();
+  res.set('Content-Type', r.rows[0].mime || 'image/jpeg');
+  res.set('Cache-Control', 'private, max-age=31536000, immutable'); // фото в посте не меняется: при замене получает новый номер
+  res.send(Buffer.from(r.rows[0].data, 'base64'));
+});
+
 // Всё остальное - только с проверкой Telegram
 router.use(requireTelegramAuth, safe(loadMe));
 
