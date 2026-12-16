@@ -2,7 +2,7 @@ import { Router } from 'express';
 import { query, WORKOUT_SELECT } from '../db.js';
 import { requireTelegramAuth, resolveAuth } from '../telegramAuth.js';
 import { sendPush } from '../push.js';
-import { volumeKm, bestResults, parseResult, disciplineKey, higherIsBetter } from '../ai.js';
+import { volumeKm, bestResults, parseResult, disciplineKey, higherIsBetter, compStarts } from '../ai.js';
 import { socialReady, visibleToSql, canSeeCustom, manualRecordsAsStarts, pioneerNo, isCoachOf, shareGroup, newGroupCode, getRefCode, referralStats, REF_MIN_WORKOUTS, REF_MAX_BONUS } from '../social.js';
 
 const router = Router();
@@ -117,17 +117,24 @@ async function startsByUser(userIds) {
   Object.entries(manual).forEach(([uid, list]) => { (by[uid] ||= []).push(...list); });
   return by;
 }
-// Старт - личный рекорд, если он лучше всех прошлых стартов человека в этой дисциплине
+// Запись - личный рекорд, если хотя бы один её старт лучше всех прошлых стартов человека в этой дисциплине
 function isPersonalBest(w, starts) {
   const c = asComp(w.competition);
-  if (!c?.discipline || !c?.result) return false;
-  const v = parseResult(c.result, c.discipline);
-  if (v == null) return false;
   const d = String(w.date).slice(0, 10);
-  const key = disciplineKey(c.discipline);
-  const prev = bestResults((starts || []).filter((x) => x.id !== w.id && x.date <= d))
-    .find((b) => disciplineKey(b.discipline) === key);
-  return !prev || (higherIsBetter(c.discipline) ? v > prev.value : v < prev.value);
+  const prevAll = (starts || []).filter((x) => x.id !== w.id && x.date <= d);
+  const bestToday = {};
+  for (const st of compStarts(c)) {
+    if (!st?.discipline || !st?.result) continue;
+    const v = parseResult(st.result, st.discipline);
+    if (v == null) continue;
+    const key = disciplineKey(st.discipline);
+    const cur = bestToday[key];
+    if (!cur || (higherIsBetter(st.discipline) ? v > cur.v : v < cur.v)) bestToday[key] = { v, st };
+  }
+  return Object.entries(bestToday).some(([key, { v, st }]) => {
+    const prev = bestResults(prevAll).find((b) => disciplineKey(b.discipline) === key);
+    return !prev || (higherIsBetter(st.discipline) ? v > prev.value : v < prev.value);
+  });
 }
 
 async function withSocial(workouts, meId, knownStarts) {
